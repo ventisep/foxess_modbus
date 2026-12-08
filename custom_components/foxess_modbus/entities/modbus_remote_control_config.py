@@ -15,6 +15,7 @@ from .inverter_model_spec import EntitySpec
 from .inverter_model_spec import InverterModelSpec
 from .inverter_model_spec import ModbusAddressSpecBase
 from .modbus_remote_control_number import ModbusRemoteControlNumberDescription
+from .modbus_remote_control_select import ForceChargeFallbackSelectDescription
 from .modbus_remote_control_select import ModbusRemoteControlSelectDescription
 
 
@@ -193,6 +194,9 @@ class ModbusRemoteControlFactory:
             charge_power,
             discharge_power,
             remote_control_select,
+            ForceChargeFallbackSelectDescription(
+                key="force_charge_fallback", name="Force Charge Fallback", models=all_models
+            ),
             force_charge_max_soc,
         ]
 

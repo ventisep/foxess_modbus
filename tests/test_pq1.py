@@ -13,10 +13,12 @@ from homeassistant.components.number import NumberEntity
 from homeassistant.components.select import SelectEntity
 from homeassistant.components.sensor import SensorEntity
 from homeassistant.core import HomeAssistant
+from homeassistant.core import State
 from homeassistant.helpers import entity_registry
 
 from custom_components.foxess_modbus.client.modbus_client import ModbusClient
 from custom_components.foxess_modbus.common.entity_controller import ModbusControllerEntity
+from custom_components.foxess_modbus.common.entity_controller import RemoteControlMode
 from custom_components.foxess_modbus.common.exceptions import AutoconnectFailedError
 from custom_components.foxess_modbus.common.types import ConnectionType
 from custom_components.foxess_modbus.common.types import Inv
@@ -32,6 +34,7 @@ from custom_components.foxess_modbus.const import MAX_READ
 from custom_components.foxess_modbus.const import UNIQUE_ID_PREFIX
 from custom_components.foxess_modbus.entities.inverter_model_spec import ModbusAddressSpec
 from custom_components.foxess_modbus.entities.modbus_lambda_sensor import ModbusLambdaSensor
+from custom_components.foxess_modbus.entities.modbus_remote_control_select import ForceChargeFallbackSelect
 from custom_components.foxess_modbus.entities.modbus_select import ModbusSelect
 from custom_components.foxess_modbus.entities.modbus_select import ModbusSelectDescription
 from custom_components.foxess_modbus.entities.modbus_sensor import ModbusSensor
@@ -245,6 +248,7 @@ def test_profile_and_entities(controller: ModbusController, sensors: dict[str, S
     }
     assert {entity.entity_description.key for entity in selects} == {
         "force_charge_mode",
+        "force_charge_fallback",
         "remote_control_target",
         "work_mode",
     }
@@ -658,3 +662,21 @@ def test_firmware(
     key = {36001: "master_version", 36002: "slave_version", 36003: "manager_version"}[register]
     set_registers(controller, {register: raw})
     assert sensors[key].native_value == decoded
+
+
+async def test_restore_force_charge_fallback(controller: ModbusController) -> None:
+    profile = inverter_connection_type_profile_from_config(controller.inverter_details)
+    fallback = next(
+        e for e in profile.create_entities(SelectEntity, controller) if isinstance(e, ForceChargeFallbackSelect)
+    )
+    assert fallback.current_option == "Hold"
+    assert fallback.available
+    with patch.object(fallback, "async_get_last_state", return_value=State(fallback.entity_id, "Resume")):
+        await fallback.async_added_to_hass()
+    assert fallback.current_option == "Resume"
+    with patch.object(fallback, "async_write_ha_state"):
+        await fallback.async_select_option("Hold")
+    assert fallback.current_option == "Hold"
+    assert controller.remote_control_manager is not None
+    assert controller.remote_control_manager.mode == RemoteControlMode.DISABLE
+    await fallback.async_will_remove_from_hass()

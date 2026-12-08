@@ -1,7 +1,9 @@
+import asyncio
 import logging
 
 from .common.entity_controller import EntityController
 from .common.entity_controller import EntityRemoteControlManager
+from .common.entity_controller import ForceChargeFallback
 from .common.entity_controller import ModbusControllerEntity
 from .common.entity_controller import RemoteControlMode
 from .common.types import RegisterType
@@ -34,7 +36,10 @@ class RemoteControlManager(EntityRemoteControlManager, ModbusControllerEntity):
         self._discharge_power: int | None = None
         self._charge_power: int | None = None
         self._max_soc_override: int | None = None
-        self._is_updating = False
+        # Polls, reconnects and user mode changes share this lock so each command
+        # finishes its register writes before the next command starts.
+        self._update_lock = asyncio.Lock()
+        self.force_charge_fallback = ForceChargeFallback.HOLD
 
         modbus_addresses = [
             *self._addresses.battery_soc,
@@ -64,12 +69,13 @@ class RemoteControlManager(EntityRemoteControlManager, ModbusControllerEntity):
 
     @property
     def mode(self) -> RemoteControlMode:
-        return self._mode
+        return self._prev_mode if self.supports_hold else self._mode
 
     async def set_mode(self, mode: RemoteControlMode) -> None:
-        if self._mode != mode:
-            self._mode = mode
-            await self._update()
+        async with self._update_lock:
+            if self._mode != mode:
+                self._mode = mode
+                await self._update()
 
     @property
     def charge_power(self) -> int | None:
@@ -164,10 +170,14 @@ class RemoteControlManager(EntityRemoteControlManager, ModbusControllerEntity):
 
         if soc is not None and max_soc is not None and soc >= max_soc:
             if self.supports_hold:
-                # There's no Back-up work mode to fall back on here: releasing remote control would hand the
-                # inverter back to its scheduler, which discharges the battery we've just filled.
-                _LOGGER.debug("Force charge: soc %s%% >= max soc %s%%, holding", soc, max_soc)
-                await self._update_hold()
+                # Latch the decision before writing: if a write fails, the next poll retries
+                # the fallback even if SOC has since dropped below the cutoff.
+                if self.force_charge_fallback == ForceChargeFallback.HOLD:
+                    self._mode = RemoteControlMode.HOLD
+                    await self._update_hold()
+                else:
+                    self._mode = RemoteControlMode.DISABLE
+                    await self._disable_remote_control()
                 return
             _LOGGER.debug("Force charge: soc %s%% >= max soc %s%%, using Back-up", soc, max_soc)
             # Avoid discharging the battery with Back-Up
@@ -196,6 +206,8 @@ class RemoteControlManager(EntityRemoteControlManager, ModbusControllerEntity):
         # We do seem to need to leave a bit of a gap: the inverter will happily provide the battery with ~50W less than
         # it can take and still clip PV: I suspect this is to do with losses somewhere, but I'm not quite sure where.
 
+        # Resume hands control back to the configured work mode, so preserve it during charging.
+        charge_work_mode = None if self.supports_hold else WorkMode.BACK_UP
         max_import_power = self._charge_power
         inverter_capacity = self._controller.inverter_capacity
 
@@ -206,8 +218,7 @@ class RemoteControlManager(EntityRemoteControlManager, ModbusControllerEntity):
         # (If we do, we can end up limiting the power to the max PV power, rather than the max inverter input power).
         if not self._has_any_pv_voltage():
             _LOGGER.debug("Remote control: no sun (or PV unavailable), defaulting to %sW", max_import_power)
-            # If remote control stops, we want to be in Back-up
-            await self._enable_remote_control(WorkMode.BACK_UP)
+            await self._enable_remote_control(charge_work_mode)
             await self._write_active_power(-max_import_power)
             return
 
@@ -220,7 +231,7 @@ class RemoteControlManager(EntityRemoteControlManager, ModbusControllerEntity):
                 "Remote control: max or current battery charge power unavailable, defaulting to %sW",
                 max_import_power,
             )
-            await self._enable_remote_control(WorkMode.BACK_UP)
+            await self._enable_remote_control(charge_work_mode)
             await self._write_active_power(-max_import_power)
             return
 
@@ -232,8 +243,10 @@ class RemoteControlManager(EntityRemoteControlManager, ModbusControllerEntity):
         # Similarly, if the max battery power is very small, we won't be able to set the setpoint such that there's a
         # margin for PV, which means we run the risk of completely clipping PV.
         if max_battery_charge_power < 50:
-            _LOGGER.debug("Remote control: max battery charge power is %sW, using Back-up", max_battery_charge_power)
-            await self._disable_remote_control(WorkMode.BACK_UP)
+            _LOGGER.debug(
+                "Remote control: max battery charge power is %sW, releasing remote control", max_battery_charge_power
+            )
+            await self._disable_remote_control(charge_work_mode)
             return
 
         # If we're just switching to export, do a cycle with 0 import. This tells us how much PV is providing
@@ -279,8 +292,7 @@ class RemoteControlManager(EntityRemoteControlManager, ModbusControllerEntity):
                 self._current_import_power,
             )
 
-        # If remote control stops, we want to be in Back-up, charging as much as we can
-        await self._enable_remote_control(WorkMode.BACK_UP)
+        await self._enable_remote_control(charge_work_mode)
         await self._write_active_power(-self._current_import_power)
 
     async def _update_discharge(self) -> None:
@@ -306,12 +318,12 @@ class RemoteControlManager(EntityRemoteControlManager, ModbusControllerEntity):
             await self._disable_remote_control()
             return
 
-        await self._enable_remote_control(WorkMode.BACK_UP, target=self._addresses.hold_target)
+        await self._enable_remote_control(None, target=self._addresses.hold_target)
         # A command of exactly 0W is ignored (the inverter carries on with its scheduled mode and discharges
         # into the load). -1W is honoured, and the battery sits at 0W.
         await self._write_active_power(-1)
 
-    async def _enable_remote_control(self, fallback_work_mode: WorkMode, target: int | None = None) -> None:
+    async def _enable_remote_control(self, fallback_work_mode: WorkMode | None, target: int | None = None) -> None:
         # We set a fallback work mode so that the inverter still does "roughly" the right thing if we disconnect
         # (This might not be available, e.g. on H1 LAN)
         if (
@@ -410,24 +422,15 @@ class RemoteControlManager(EntityRemoteControlManager, ModbusControllerEntity):
         return self._modbus_addresses
 
     async def poll_complete_callback(self) -> None:
-        if self._is_updating:
-            return
-        self._is_updating = True
-        try:
+        async with self._update_lock:
             await self._update()
-        finally:
-            self._is_updating = False
 
     async def became_connected_callback(self) -> None:
-        self._remote_control_enabled = False
-        self._applied_target = None
-        if self._is_updating:
-            return
-        self._is_updating = True
-        try:
+        async with self._update_lock:
+            if self._mode != RemoteControlMode.DISABLE or not self.supports_hold:
+                self._remote_control_enabled = False
+                self._applied_target = None
             await self._update()
-        finally:
-            self._is_updating = False
 
     def update_callback(self, changed_addresses: set[int]) -> None:
         pass

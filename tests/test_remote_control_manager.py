@@ -8,6 +8,7 @@ from unittest.mock import call
 import pytest
 
 from custom_components.foxess_modbus.common.entity_controller import EntityController
+from custom_components.foxess_modbus.common.entity_controller import ForceChargeFallback
 from custom_components.foxess_modbus.common.entity_controller import RemoteControlMode
 from custom_components.foxess_modbus.common.types import Inv
 from custom_components.foxess_modbus.common.types import RegisterType
@@ -107,7 +108,55 @@ async def test_pq1_soc_cutoff(controller: MagicMock, manager: RemoteControlManag
     # Full: hold rather than release, as releasing lets the scheduler discharge the battery again.
     assert controller.write_register.await_args_list[-1] == call(46001, 5)
     assert controller.write_registers.await_args_list[-1] == call(46003, [65535, 65535])
-    assert manager.mode == RemoteControlMode.FORCE_CHARGE
+    assert manager.mode == RemoteControlMode.HOLD
+    # SOC dropping below the target leaves the completed charge in Hold.
+    controller.read.side_effect = lambda address, **_: 90 if address == 31024 else 100
+    controller.reset_mock()
+    await manager.poll_complete_callback()
+    controller.write_registers.assert_awaited_once_with(46003, [65535, 65535])
+
+
+@pytest.mark.parametrize("fail_release", [False, True])
+async def test_resume_at_soc_cutoff(controller: MagicMock, manager: RemoteControlManager, fail_release: bool) -> None:
+    manager.force_charge_fallback = ForceChargeFallback.RESUME
+    await manager.set_mode(RemoteControlMode.FORCE_CHARGE)
+    manager.max_soc = 73
+    controller.reset_mock()
+    if fail_release:
+        controller.write_register.side_effect = OSError("release failed")
+        with pytest.raises(OSError, match="release failed"):
+            await manager.poll_complete_callback()
+        controller.write_register.side_effect = None
+        manager.max_soc = 100
+        controller.reset_mock()
+    await manager.poll_complete_callback()
+    assert controller.write_register.await_args_list == [call(46001, 12), call(46002, 60)]
+    assert manager.mode == RemoteControlMode.DISABLE
+    manager.max_soc = 100
+    controller.reset_mock()
+    await manager.poll_complete_callback()
+    controller.write_register.assert_not_awaited()
+    controller.write_registers.assert_not_awaited()
+
+
+async def test_hold_reapplied_on_reconnect(controller: MagicMock, manager: RemoteControlManager) -> None:
+    await manager.set_mode(RemoteControlMode.HOLD)
+    controller.reset_mock()
+    controller.is_connected = False
+    await manager.poll_complete_callback()
+    controller.write_register.assert_not_awaited()
+    controller.write_registers.assert_not_awaited()
+
+    controller.read_registers.return_value = [4]  # Battery target, enable bit cleared during outage
+    controller.is_connected = True
+    await manager.became_connected_callback()
+    assert manager.mode == RemoteControlMode.HOLD
+    assert controller.write_register.await_args_list == [call(46002, 20), call(46001, 5)]
+    controller.write_registers.assert_awaited_once_with(46003, [65535, 65535])
+
+    controller.read_registers.return_value = [5]
+    await manager.set_mode(RemoteControlMode.DISABLE)
+    assert controller.write_register.await_args_list[-2:] == [call(46001, 12), call(46002, 60)]
 
 
 @pytest.mark.parametrize("words", [[], [12, 0], [-1], [65536]])

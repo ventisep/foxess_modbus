@@ -42,7 +42,14 @@ class RemoteControlMode(Enum):
     HOLD = 3
 
 
+class ForceChargeFallback(Enum):
+    HOLD = "Hold"
+    RESUME = "Resume"
+
+
 class EntityRemoteControlManager(ABC):
+    force_charge_fallback: ForceChargeFallback
+
     @property
     def supports_hold(self) -> bool:
         """Whether RemoteControlMode.HOLD is available on this inverter"""

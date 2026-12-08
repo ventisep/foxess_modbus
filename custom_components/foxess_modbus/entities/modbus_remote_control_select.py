@@ -9,8 +9,10 @@ from homeassistant.components.select import SelectEntity
 from homeassistant.components.select import SelectEntityDescription
 from homeassistant.const import Platform
 from homeassistant.helpers.entity import Entity
+from homeassistant.helpers.restore_state import RestoreEntity
 
 from ..common.entity_controller import EntityController
+from ..common.entity_controller import ForceChargeFallback
 from ..common.entity_controller import RemoteControlMode
 from ..common.types import Inv
 from ..common.types import RegisterType
@@ -102,6 +104,54 @@ class ModbusRemoteControlSelect(ModbusEntityMixin, SelectEntity):
     def update_callback(self, _changed_addresses: set[int]) -> None:
         if self._manager.mode != self._prev_option:
             self.schedule_update_ha_state()
+
+    @property
+    def addresses(self) -> list[int]:
+        return []
+
+
+@dataclass(kw_only=True, **ENTITY_DESCRIPTION_KWARGS)
+class ForceChargeFallbackSelectDescription(ModbusRemoteControlSelectDescription):  # type: ignore[misc]
+    def create_entity_if_supported(
+        self, controller: EntityController, inverter_model: Inv, register_type: RegisterType
+    ) -> Entity | None:
+        manager = controller.remote_control_manager
+        if manager is None or not manager.supports_hold:
+            return None
+        if not self._supports_inverter_model(self.models, inverter_model, register_type):
+            return None
+        return ForceChargeFallbackSelect(controller, self)
+
+
+class ForceChargeFallbackSelect(ModbusEntityMixin, RestoreEntity, SelectEntity):
+    """Local per-inverter preference applied the next time Force Charge reaches its target."""
+
+    def __init__(self, controller: EntityController, description: ForceChargeFallbackSelectDescription) -> None:
+        self._controller = controller
+        self.entity_description = description
+        self.entity_id = self._get_entity_id(Platform.SELECT)
+        self._attr_options = [option.value for option in ForceChargeFallback]
+        assert controller.remote_control_manager is not None
+        self._manager = controller.remote_control_manager
+
+    @property
+    def available(self) -> bool:
+        # HA can store this preference while the inverter is offline.
+        return True
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        saved = await self.async_get_last_state()
+        if saved and saved.state in self.options:
+            self._manager.force_charge_fallback = ForceChargeFallback(saved.state)
+
+    @property
+    def current_option(self) -> str:
+        return self._manager.force_charge_fallback.value
+
+    async def async_select_option(self, option: str) -> None:
+        self._manager.force_charge_fallback = ForceChargeFallback(option)
+        self.async_write_ha_state()
 
     @property
     def addresses(self) -> list[int]:
