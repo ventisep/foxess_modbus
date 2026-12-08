@@ -1,7 +1,10 @@
 """Time period config"""
 
 import logging
+from abc import ABC
+from abc import abstractmethod
 from dataclasses import dataclass
+from enum import Enum
 from typing import Callable
 
 from homeassistant.components.binary_sensor import BinarySensorDeviceClass
@@ -10,6 +13,7 @@ from homeassistant.const import Platform
 from ..common.entity_controller import EntityController
 from ..common.types import Inv
 from ..common.types import RegisterType
+from .entity_factory import EntityFactory
 from .inverter_model_spec import InverterModelSpec
 from .inverter_model_spec import ModbusAddressSpecBase
 from .modbus_binary_sensor import ModbusBinarySensorDescription
@@ -24,6 +28,16 @@ _LOGGER = logging.getLogger(__name__)
 # mypy: disable-error-code="call-arg"
 
 
+class ChargePeriodLayout(Enum):
+    """How an inverter stores its charge periods"""
+
+    # Fixed registers per period: H1's 41001-41006, or one time group per period (H3 Smart, EVO)
+    FIXED = "fixed"
+    # The PQ1's sorted schedule record list, see pq1_schedule. A period has no fixed registers: the
+    # addresses below all point at the scheduler switch, and reads/writes go through pq1_schedule.
+    PQ1_RECORD_LIST = "pq1_record_list"
+
+
 @dataclass(frozen=True)
 class ModbusChargePeriodAddressConfig:
     """Defines the set of registers which are used to define a charge period"""
@@ -31,6 +45,24 @@ class ModbusChargePeriodAddressConfig:
     period_start_address: int
     period_end_address: int
     enable_charge_from_grid_address: int
+    # The following are used by inverters which define a charge period via the time-period/group system
+    # (e.g. the H3 Smart). On such inverters the charge period is a contiguous block of registers, rather
+    # than the 3 independent registers used by the H1. The enable_address doubles as the base address of
+    # the block.
+    enable_address: int | None = None
+    work_mode_address: int | None = None
+    soc_address: int | None = None
+    fdsoc_address: int | None = None
+    fdpwr_address: int | None = None
+    enable_flag_address: int | None = None
+    # The global Max SoC / Min SoC OnGrid registers which the time-period system mirrors into the group's
+    # SoC bounds (offset +4). These are the GUI-editable values (e.g. 46620 / 46611 on the H3 Smart).
+    # 46620 ("Maximum SoC From Grid") is the documented +4 high byte; 46610 ("Maximum SoC") is not.
+    max_soc_global_address: int | None = None
+    min_soc_global_address: int | None = None
+    layout: ChargePeriodLayout = ChargePeriodLayout.FIXED
+    # Which charge period this is (0-based), for layouts where that isn't given by the addresses
+    period_index: int = 0
 
 
 @dataclass(frozen=True)
@@ -81,15 +113,71 @@ class ChargePeriodAddressSpec:
 
         return self._get_address(lambda x: x.enable_charge_from_grid_address)
 
-    def _get_address(self, accessor: Callable[[ModbusChargePeriodAddressConfig], int]) -> InverterModelSpec:
+    def get_enable_address(self) -> InverterModelSpec:
+        """Gets a InverterModelSpec instance to describe the time-group enable address"""
+
+        return self._get_address(lambda x: x.enable_address)
+
+    def get_work_mode_address(self) -> InverterModelSpec:
+        """Gets a InverterModelSpec instance to describe the time-group work mode address"""
+
+        return self._get_address(lambda x: x.work_mode_address)
+
+    def get_soc_address(self) -> InverterModelSpec:
+        """Gets a InverterModelSpec instance to describe the time-group SoC address"""
+
+        return self._get_address(lambda x: x.soc_address)
+
+    def get_fdsoc_address(self) -> InverterModelSpec:
+        """Gets a InverterModelSpec instance to describe the time-group FDSOC address"""
+
+        return self._get_address(lambda x: x.fdsoc_address)
+
+    def get_fdpwr_address(self) -> InverterModelSpec:
+        """Gets a InverterModelSpec instance to describe the time-group force-charge power address"""
+
+        return self._get_address(lambda x: x.fdpwr_address)
+
+    def get_enable_flag_address(self) -> InverterModelSpec:
+        """Gets a InverterModelSpec instance to describe the time-group enable flag address"""
+
+        return self._get_address(lambda x: x.enable_flag_address)
+
+    def get_max_soc_global_address(self) -> InverterModelSpec:
+        """Gets a InverterModelSpec instance to describe the global Max SoC address"""
+
+        return self._get_address(lambda x: x.max_soc_global_address)
+
+    def get_min_soc_global_address(self) -> InverterModelSpec:
+        """Gets a InverterModelSpec instance to describe the global Min SoC OnGrid address"""
+
+        return self._get_address(lambda x: x.min_soc_global_address)
+
+    def _get_address(self, accessor: Callable[[ModbusChargePeriodAddressConfig], int | None]) -> InverterModelSpec:
         addresses: dict[RegisterType, list[int] | None] = {}
         for register_type, address_config in self.register_types.items():
-            addresses[register_type] = [accessor(address_config)]
+            address = accessor(address_config)
+            addresses[register_type] = [address] if address is not None else None
         return ModbusAddressSpecBase(addresses, self.models)
 
 
+class ChargePeriodFactory(ABC):
+    """Creates the entities and the ModbusChargePeriodInfo for one charge period"""
+
+    entity_descriptions: list[EntityFactory]
+
+    @abstractmethod
+    def create_charge_period_config_if_supported(
+        self,
+        controller: EntityController,
+        inverter_model: Inv,
+        register_type: RegisterType,
+    ) -> ModbusChargePeriodInfo | None:
+        """The charge period's ModbusChargePeriodInfo, or None if the inverter doesn't have it"""
+
+
 @dataclass
-class ModbusChargePeriodFactory:
+class ModbusChargePeriodFactory(ChargePeriodFactory):
     """
     Factory which creates various things required to define and specify a charge period
 
@@ -109,6 +197,7 @@ class ModbusChargePeriodFactory:
         enable_force_charge_name: str,
         enable_charge_from_grid_key: str,
         enable_charge_from_grid_name: str,
+        enable_force_charge_from_enable_address: bool = False,
     ) -> None:
         self.address_specs = addresses
 
@@ -120,6 +209,7 @@ class ModbusChargePeriodFactory:
         period_start_address = [x.get_start_address() for x in addresses]
         period_end_address = [x.get_end_address() for x in addresses]
         enable_charge_from_grid_address = [x.get_enable_charge_from_grid_address() for x in addresses]
+        enable_address = [x.get_enable_address() for x in addresses]
 
         self.period_start = ModbusChargePeriodStartEndSensorDescription(
             key=period_start_key,
@@ -137,13 +227,24 @@ class ModbusChargePeriodFactory:
             icon="mdi:timer-stop-outline",
             validate=[Time()],
         )
-        self.enable_force_charge = ModbusEnableForceChargeSensorDescription(
-            key=enable_force_charge_key,
-            name=enable_force_charge_name,
-            period_start_address=period_start_address,
-            period_end_address=period_end_address,
-            validate=[Time()],
-        )
+        if enable_force_charge_from_enable_address:
+            # Inverters which define charge periods via the time-group system (e.g. the H3 Smart) control
+            # force charge with a dedicated enable register (the time-group enable), rather than by
+            # inferring it from the start/end times.
+            self.enable_force_charge: EntityFactory = ModbusBinarySensorDescription(
+                key=enable_force_charge_key,
+                name=enable_force_charge_name,
+                address=enable_address,
+                icon_func=lambda x: "mdi:battery-lock" if x else "mdi:battery-lock-open",
+            )
+        else:
+            self.enable_force_charge = ModbusEnableForceChargeSensorDescription(
+                key=enable_force_charge_key,
+                name=enable_force_charge_name,
+                period_start_address=period_start_address,
+                period_end_address=period_end_address,
+                validate=[Time()],
+            )
         self.enable_charge_from_grid = ModbusBinarySensorDescription(
             key=enable_charge_from_grid_key,
             name=enable_charge_from_grid_name,
@@ -155,7 +256,7 @@ class ModbusChargePeriodFactory:
             icon_func=lambda x: "mdi:battery-charging" if x else "mdi:battery",
         )
 
-        self.entity_descriptions = [
+        self.entity_descriptions: list[EntityFactory] = [
             self.period_start,
             self.period_end,
             self.enable_force_charge,
